@@ -1,8 +1,9 @@
 //! Transaction（收支记录）领域集成测试：TX-001 ~ TX-014 + 边界用例。
 //!
 //! 权威表结构见 `docs/design/paadm数据表结构设计.md`：
-//! `transactions(id, user_id, type, amount, category, description, occurred_at, created_at, updated_at)`；
-//! 金额 `amount` 为整数人民币分（¥18.50 → 1850），第一版没有币种字段。
+//! `transactions(id, user_id, type, amount, currency, category, description,
+//! occurred_at, created_at, updated_at)`；
+//! 金额 `amount` 为整数最小货币单位（默认人民币分，¥18.50 → 1850），`currency` 缺省 CNY。
 //!
 //! 全部用例通过真实 `paadm` 子进程执行，使用独立临时 SQLite 数据库
 //! （`tests/common/mod.rs` 的 `TestDb`，会自动创建测试用户并带上 `--user-id`）。
@@ -155,12 +156,12 @@ fn tx_001_create_expense() {
     assert!(data["id"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(data["created_at"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(data["updated_at"].as_str().is_some_and(|s| !s.is_empty()));
-    // 旧字段（最小货币单位 / 币种）已删除。
+    // 旧字段 amount_minor 已删除；币种缺省为 CNY。
     assert!(
         data.get("amount_minor").is_none(),
         "不应再有 amount_minor: {data}"
     );
-    assert!(data.get("currency").is_none(), "第一版没有币种字段: {data}");
+    assert_eq!(data["currency"], "CNY", "缺省币种必须是 CNY: {data}");
 
     // 记录可通过 get 读回，且列表计数为 1。
     let id = id_of(&data);
@@ -403,14 +404,18 @@ fn tx_009_summary_income_expense_not_mixed() {
     create_with(&db, "expense", 500, TS_2, &["--category", "food"]);
 
     let summary = run_ok_json(&db, &summary_cmd(&[]));
+    assert_eq!(summary["currency"], "CNY");
     assert_eq!(summary["income_total"], 500_000);
     assert_eq!(summary["expense_total"], 2350);
     assert_eq!(summary["net_total"], 497_650);
-    // 新结构没有按币种分组的 groups 字段。
+    // 新结构没有按币种分组的 groups 字段，币种明细在 by_currency。
     assert!(
         summary.get("groups").is_none(),
         "不应再按币种分组: {summary}"
     );
+    let by_currency = summary["by_currency"].as_array().expect("by_currency");
+    assert_eq!(by_currency.len(), 1, "只有人民币一种币种: {summary}");
+    assert_eq!(by_currency[0]["currency"], "CNY");
 
     // by_category 按 category 升序，收入与支出分别累计。
     let rows = summary["by_category"].as_array().expect("by_category");
@@ -577,32 +582,124 @@ fn tx_013_fractional_amount_no_float_error() {
 }
 
 // ---------------------------------------------------------------------------
-// TX-014 单币种（人民币）：旧的 --currency / --amount-minor 参数已删除
+// TX-014 币种：缺省 CNY、显式值归一化为大写、非法值拒绝
 // ---------------------------------------------------------------------------
 
 #[test]
-fn tx_014_single_currency_rmb_no_currency_field() {
+fn tx_014_currency_default_and_normalization() {
     let db = TestDb::new();
 
-    // 旧参数被 clap 拒绝：参数错误，不写入数据。
-    let mut args = create_cmd("expense", 100, TS_1);
-    args.extend(["--currency".to_string(), "CNY".to_string()]);
-    let (value, code) = run_fail_json(&db, &args);
-    assert_eq!(code, 2);
-    assert_error_code(&value, "INVALID_ARGUMENT");
+    // 缺省币种为人民币。
+    let default = create_with(&db, "expense", 1850, TS_1, &[]);
+    assert_eq!(default["currency"], "CNY");
 
+    // 显式币种统一转大写。
+    let usd = create_with(&db, "expense", 1250, TS_2, &["--currency", "usd"]);
+    assert_eq!(usd["currency"], "USD");
+
+    // 旧参数 --amount-minor 已被删除。
     let mut args = create_cmd("expense", 100, TS_1);
     args.extend(["--amount-minor".to_string(), "100".to_string()]);
     let (value, code) = run_fail_json(&db, &args);
     assert_eq!(code, 2);
     assert_error_code(&value, "INVALID_ARGUMENT");
-    assert!(run_ok_items(&db, &list_cmd(&[])).is_empty());
 
-    // 合法记录的输出只有 amount（人民币分），没有币种字段。
-    let data = create_with(&db, "expense", 1850, TS_1, &[]);
-    assert_eq!(data["amount"], 1850);
-    assert!(data.get("currency").is_none());
-    assert!(data.get("amount_minor").is_none());
+    // 非法币种被拒绝，且不写入数据。
+    for currency in ["", "CN", "CNY1", "12", "yuan", "¥"] {
+        let mut args = create_cmd("expense", 100, TS_1);
+        args.extend(["--currency".to_string(), currency.to_string()]);
+        let (value, code) = run_fail_json(&db, &args);
+        assert_eq!(code, 2, "currency={currency:?}");
+        assert_error_code(&value, "INVALID_ARGUMENT");
+    }
+    assert_eq!(
+        run_ok_items(&db, &list_cmd(&[])).len(),
+        2,
+        "校验失败不得写入数据"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// TX-015 多币种：不同币种绝不直接相加，汇总按币种拆分
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tx_015_multi_currency_summary_not_mixed() {
+    let db = TestDb::new();
+    create_with(&db, "income", 500_000, TS_1, &["--category", "salary"]);
+    create_with(
+        &db,
+        "expense",
+        1850,
+        TS_2,
+        &["--category", "food", "--currency", "USD"],
+    );
+    create_with(
+        &db,
+        "expense",
+        500,
+        TS_3,
+        &["--category", "food", "--currency", "usd"],
+    );
+
+    // 默认主币种为 CNY：只统计人民币，不把美元金额加进来。
+    let summary = run_ok_json(&db, &summary_cmd(&[]));
+    assert_eq!(summary["currency"], "CNY");
+    assert_eq!(summary["income_total"], 500_000);
+    assert_eq!(
+        summary["expense_total"], 0,
+        "美元支出不得混入 CNY: {summary}"
+    );
+    assert_eq!(summary["net_total"], 500_000);
+
+    let by_currency = summary["by_currency"].as_array().expect("by_currency");
+    assert_eq!(by_currency.len(), 2, "CNY 与 USD 必须各自独立: {summary}");
+    assert_eq!(by_currency[0]["currency"], "CNY");
+    assert_eq!(by_currency[0]["income_total"], 500_000);
+    assert_eq!(by_currency[0]["expense_total"], 0);
+    assert_eq!(by_currency[1]["currency"], "USD");
+    assert_eq!(by_currency[1]["income_total"], 0);
+    assert_eq!(by_currency[1]["expense_total"], 2350);
+    assert_eq!(by_currency[1]["net_total"], -2350);
+    assert_eq!(by_currency[1]["by_category"][0]["category"], "food");
+    assert_eq!(by_currency[1]["by_category"][0]["expense"], 2350);
+
+    // 按币种筛选：只统计美元。
+    let usd_summary = run_ok_json(&db, &summary_cmd(&["--currency", "usd"]));
+    assert_eq!(usd_summary["currency"], "USD");
+    assert_eq!(usd_summary["income_total"], 0);
+    assert_eq!(usd_summary["expense_total"], 2350);
+    assert_eq!(usd_summary["net_total"], -2350);
+    assert_eq!(usd_summary["by_currency"].as_array().map(Vec::len), Some(1));
+
+    // 列表也支持按币种筛选。
+    let usd_items = run_ok_items(&db, &list_cmd(&["--currency", "USD"]));
+    assert_eq!(usd_items.len(), 2);
+    assert_eq!(amounts_of(&usd_items), vec![1850, 500]);
+
+    // 修改币种后，旧币种汇总不再包含该记录。
+    let cny_item = run_ok_items(&db, &list_cmd(&["--currency", "CNY"]))[0].clone();
+    let id = id_of(&cny_item);
+    let mut args = update_cmd(&id);
+    args.extend(["--currency".to_string(), "HKD".to_string()]);
+    let updated = run_ok_json(&db, &args);
+    assert_eq!(updated["currency"], "HKD");
+
+    let summary = run_ok_json(&db, &summary_cmd(&[]));
+    assert_eq!(summary["income_total"], 0);
+    assert_eq!(summary["expense_total"], 0);
+    let codes: Vec<&str> = summary["by_currency"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["currency"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, vec!["HKD", "USD"]);
+
+    // 非法币种筛选返回参数错误。
+    let (value, code) = run_fail_json(&db, &summary_cmd(&["--currency", "EU"]));
+    assert_eq!(code, 2);
+    assert_error_code(&value, "INVALID_ARGUMENT");
 }
 
 // ---------------------------------------------------------------------------
@@ -619,10 +716,12 @@ fn tx_extra_empty_database_summary_and_list() {
     assert_eq!(data["count"], 0);
 
     let summary = run_ok_json(&db, &summary_cmd(&[]));
+    assert_eq!(summary["currency"], "CNY");
     assert_eq!(summary["income_total"], 0);
     assert_eq!(summary["expense_total"], 0);
     assert_eq!(summary["net_total"], 0);
     assert_eq!(summary["by_category"].as_array().map(Vec::len), Some(0));
+    assert_eq!(summary["by_currency"].as_array().map(Vec::len), Some(0));
 
     // 人类可读模式同样成功输出。
     let output = db.raw(&["transaction", "list"]);
@@ -740,12 +839,13 @@ fn tx_extra_input_json_create_and_update() {
         "--input-json".to_string(),
         "-".to_string(),
     ];
-    let payload = r#"{"type":"expense","amount":1850,"category":"food","description":"午饭","occurred_at":"2026-11-17T12:00:00+08:00"}"#;
+    let payload = r#"{"type":"expense","amount":1850,"currency":"usd","category":"food","description":"午饭","occurred_at":"2026-11-17T12:00:00+08:00"}"#;
     let output = db.raw_json_with_stdin(&as_str_args(&create_args), payload);
     common::assert_success(&output, &as_str_args(&create_args));
     let data = parse_json(&output)["data"].clone();
     let id = id_of(&data);
     assert_eq!(data["amount"], 1850);
+    assert_eq!(data["currency"], "USD", "JSON 输入同样归一化币种");
     assert_eq!(data["category"], "food");
     assert_eq!(data["user_id"], db.user_id);
 
@@ -756,11 +856,13 @@ fn tx_extra_input_json_create_and_update() {
         "--input-json".to_string(),
         "-".to_string(),
     ];
-    let update_payload = format!(r#"{{"id":"{id}","amount":2400,"category":"transport"}}"#);
+    let update_payload =
+        format!(r#"{{"id":"{id}","amount":2400,"currency":"jpy","category":"transport"}}"#);
     let output = db.raw_json_with_stdin(&as_str_args(&update_args), &update_payload);
     common::assert_success(&output, &as_str_args(&update_args));
     let updated = parse_json(&output)["data"].clone();
     assert_eq!(updated["amount"], 2400);
+    assert_eq!(updated["currency"], "JPY");
     assert_eq!(updated["category"], "transport");
     assert_eq!(updated["type"], "expense");
     assert_eq!(updated["occurred_at"], "2026-11-17T12:00:00+08:00");

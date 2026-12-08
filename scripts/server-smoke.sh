@@ -49,7 +49,7 @@ bad "重复创建用户 -> DUPLICATE_USER" '.error.code == "DUPLICATE_USER"' "$o
 out=$("$BIN" --db "$DB" --json user create --provider wechat --external-user-id second-user 2>/dev/null); rc=$?
 USER2_ID=$(printf '%s' "$out" | jq -r '.data.id')
 out=$("$BIN" --db "$DB" --json init 2>/dev/null); rc=$?
-ok "init schema v2" '.success == true and .data.schema_version == 2' "$out" "$rc"
+ok "init schema v3" '.success == true and .data.schema_version == 3' "$out" "$rc"
 
 echo "== 2. Task（items.type=task）=="
 out=$(J task create --title "完成数学作业" --description "第 3 章习题" --priority 3 --due-at "2026-11-17T23:59:00+08:00"); rc=$?
@@ -114,21 +114,30 @@ J task delete --id "$REL_TASK_ID" >/dev/null 2>&1
 out=$(J reminder get --id "$REL_REM_ID"); rc=$?
 ok "删除待办后提醒保留且 item_id 为 NULL" '.success == true and .data.item_id == null' "$out" "$rc"
 
-echo "== 5. Transaction（人民币分、无币种）=="
+echo "== 5. Transaction（币种：缺省 CNY）=="
 out=$(J transaction create --type expense --amount 1850 --category food --description "午饭" --occurred-at "2026-11-17T12:00:00+08:00"); rc=$?
-ok "transaction create 支出" '.success == true and .data.amount == 1850 and .data.type == "expense" and (.data | has("currency") | not)' "$out" "$rc"
+ok "transaction create 支出（默认 CNY）" '.success == true and .data.amount == 1850 and .data.type == "expense" and .data.currency == "CNY"' "$out" "$rc"
 TX_ID=$(printf '%s' "$out" | jq -r '.data.id')
 out=$(J transaction create --type income --amount 300000 --category salary --occurred-at "2026-11-17T09:00:00+08:00"); rc=$?
 ok "transaction create 收入" '.success == true and .data.type == "income"' "$out" "$rc"
+out=$(J transaction create --type expense --amount 920 --currency usd --category food --occurred-at "2026-11-17T18:00:00+08:00"); rc=$?
+ok "transaction create 指定币种（usd 统一大写）" '.success == true and .data.currency == "USD" and .data.amount == 920' "$out" "$rc"
+USD_TX_ID=$(printf '%s' "$out" | jq -r '.data.id')
 out=$(J transaction summary --from "2026-11-01T00:00:00+08:00" --to "2026-12-01T00:00:00+08:00"); rc=$?
-ok "summary 收支/净额" '.success == true and .data.income_total == 300000 and .data.expense_total == 1850 and .data.net_total == 298150' "$out" "$rc"
+ok "summary 收支/净额（仅 CNY）" '.success == true and .data.currency == "CNY" and .data.income_total == 300000 and .data.expense_total == 1850 and .data.net_total == 298150' "$out" "$rc"
 ok "summary 按类别统计" '(.data.by_category[] | select(.category == "food") | .expense) == 1850' "$out" "$rc"
+ok "summary by_currency 拆分且不混加" '.data.by_currency | map(.currency) == ["CNY","USD"] and (.data.by_currency[1].expense_total == 920)' "$out" "$rc"
+out=$(J transaction summary --currency USD); rc=$?
+ok "summary --currency USD" '.success == true and .data.currency == "USD" and .data.expense_total == 920 and .data.income_total == 0' "$out" "$rc"
 out=$(J transaction create --type expense --amount -100 --occurred-at "2026-11-17T12:00:00+08:00"); rc=$?
 bad "负金额拒绝" '.error.code == "INVALID_ARGUMENT"' "$out" "$rc"
+out=$(J transaction create --type expense --amount 100 --currency EU --occurred-at "2026-11-17T12:00:00+08:00"); rc=$?
+bad "非法币种拒绝" '.error.code == "INVALID_ARGUMENT"' "$out" "$rc"
 out=$(J transaction summary --from "2020-01-01T00:00:00+08:00" --to "2020-02-01T00:00:00+08:00"); rc=$?
-ok "空范围 summary 为零值" '.success == true and .data.income_total == 0 and .data.expense_total == 0 and .data.by_category == []' "$out" "$rc"
+ok "空范围 summary 为零值" '.success == true and .data.income_total == 0 and .data.expense_total == 0 and .data.by_category == [] and .data.by_currency == []' "$out" "$rc"
 out=$(J transaction delete --id "$TX_ID"); rc=$?
 ok "transaction delete" '.success == true and .data.deleted == true' "$out" "$rc"
+J transaction delete --id "$USD_TX_ID" >/dev/null 2>&1
 
 echo "== 6. Note（无标签）=="
 out=$(J note create --title "项目点子" --content '做一个"自动整理下载文件夹"的小工具；先记下来。'); rc=$?
@@ -168,7 +177,7 @@ fi
 
 echo "== 9. 数据库可靠性 =="
 out=$(J init); rc=$?
-ok "重复 init 不破坏数据" '.success == true and .data.schema_version == 2' "$out" "$rc"
+ok "重复 init 不破坏数据" '.success == true and .data.schema_version == 3' "$out" "$rc"
 out=$(J task list); rc=$?
 ok "重启后数据仍在（每次命令都是新进程）" '.success == true and .data.count >= 2' "$out" "$rc"
 WAL=$(python3 - "$DB" <<'PY'
@@ -187,14 +196,14 @@ migration_cols = [r[1] for r in conn.execute("pragma table_info(schema_migration
 users = conn.execute("select count(*) from users").fetchone()[0]
 items = conn.execute("select count(*) from items").fetchone()[0]
 assert tables == ['items', 'notes', 'reminders', 'schema_migrations', 'transactions', 'users'], tables
-assert len(indexes) == 8, indexes
+assert len(indexes) == 9, indexes
 assert migration_cols == ['version', 'applied_at'], migration_cols
 assert users == 2, users
 assert items >= 2, items
 print("SCHEMA_OK")
 PY
 if [ "$(cat /tmp/paadm-schema-check.txt)" = "SCHEMA_OK" ]; then
-  echo "PASS  表结构核对（6 表 / 8 索引 / schema_migrations.version,applied_at）"; PASS=$((PASS+1))
+  echo "PASS  表结构核对（6 表 / 9 索引 / schema_migrations.version,applied_at）"; PASS=$((PASS+1))
 else
   echo "FAIL  表结构核对 -> $(cat /tmp/paadm-schema-check.txt)"; FAIL=$((FAIL+1))
 fi

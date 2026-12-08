@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use paadm::error::codes;
 use paadm::storage::Database;
+use paadm::storage::migrations::MIGRATIONS;
 use tempfile::TempDir;
 
 fn temp_db_path() -> (TempDir, PathBuf) {
@@ -29,7 +30,7 @@ fn seed_user(conn: &rusqlite::Connection, id: &str) {
     .expect("insert user");
 }
 
-/// DB-001：首次打开自动创建数据库，且新 schema 为 6 张表 / 8 个索引 / v2。
+/// DB-001：首次打开自动创建数据库，且新 schema 为 6 张表 / 9 个索引 / v3。
 #[test]
 fn db001_first_open_initializes_new_schema() {
     let (_dir, path) = temp_db_path();
@@ -37,7 +38,7 @@ fn db001_first_open_initializes_new_schema() {
 
     let db = Database::open_path(&path).expect("open database");
     assert!(path.exists(), "database file should be created");
-    assert_eq!(db.schema_version().unwrap(), 2);
+    assert_eq!(db.schema_version().unwrap(), 3);
 
     // 只允许 6 张业务/迁移表，不存在旧的 tasks/schedules 表。
     let mut tables: Vec<String> = db
@@ -61,7 +62,7 @@ fn db001_first_open_initializes_new_schema() {
         ]
     );
 
-    // 8 个第一版索引。
+    // 9 个索引（v2 的 8 个 + v3 的币种索引）。
     let indexes: Vec<String> = db
         .connection()
         .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%' ORDER BY name")
@@ -70,7 +71,7 @@ fn db001_first_open_initializes_new_schema() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(indexes.len(), 8, "unexpected indexes: {indexes:?}");
+    assert_eq!(indexes.len(), 9, "unexpected indexes: {indexes:?}");
 
     // schema_migrations 只有 version / applied_at 两列。
     let migration_columns: Vec<String> = db
@@ -105,7 +106,7 @@ fn db002_reopen_is_idempotent_and_keeps_data() {
         .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 1);
-    assert_eq!(db.schema_version().unwrap(), 2);
+    assert_eq!(db.schema_version().unwrap(), 3);
     // 迁移记录不能重复写入。
     let migrations: i64 = db
         .connection()
@@ -113,7 +114,7 @@ fn db002_reopen_is_idempotent_and_keeps_data() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(migrations, 2);
+    assert_eq!(migrations, 3);
 }
 
 /// SYS-005：初始化后 WAL 模式与外键约束均已启用。
@@ -133,43 +134,40 @@ fn sys005_wal_and_foreign_keys_enabled() {
     assert_eq!(enabled, 1);
 }
 
-/// DB-005：旧版本数据库（仅 v1 表结构、缺索引）启动新版本时自动补迁移且保留数据。
+/// DB-005：v1 旧库（只有建表、无索引、无币种）启动新版本时自动补齐 v2+v3，且保留数据。
 #[test]
-fn db005_upgrade_adds_indexes_and_keeps_data() {
+fn db005_upgrade_from_v1_adds_indexes_and_currency() {
     let (_dir, path) = temp_db_path();
+    // 直接按 v1 迁移脚本构造“旧版本数据库”，并写入一条旧交易（无 currency 列）。
     {
-        let db = Database::open_path(&path).unwrap();
-        seed_user(db.connection(), "u-old");
-        db.connection()
-            .execute_batch(
-                "INSERT INTO items (id, user_id, title, type, status, created_at, updated_at) \
-                 VALUES ('i-old', 'u-old', 'legacy item', 'task', 'pending', '2026-11-17T00:00:00Z', '2026-11-17T00:00:00Z');",
-            )
-            .unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                 version INTEGER PRIMARY KEY,
+                 applied_at TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute_batch(MIGRATIONS[0].sql).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-11-17T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        seed_user(&conn, "u-old");
+        conn.execute_batch(
+            "INSERT INTO items (id, user_id, title, type, status, created_at, updated_at) \
+                 VALUES ('i-old', 'u-old', 'legacy item', 'task', 'pending', '2026-11-17T00:00:00Z', '2026-11-17T00:00:00Z');
+             INSERT INTO transactions (id, user_id, type, amount, category, description, occurred_at, created_at, updated_at) \
+                 VALUES ('tx-old', 'u-old', 'expense', 1850, 'food', 'legacy', '2026-11-17T12:00:00+08:00', \
+                         '2026-11-17T00:00:00Z', '2026-11-17T00:00:00Z');",
+        )
+        .unwrap();
     }
 
-    // 模拟“旧版本数据库”：只有 v1 的表结构，v2 索引不存在。
-    {
-        let db = Database::open_path(&path).unwrap();
-        db.connection()
-            .execute_batch(
-                "DELETE FROM schema_migrations WHERE version = 2;
-                 DROP INDEX idx_items_user_status;
-                 DROP INDEX idx_items_user_start;
-                 DROP INDEX idx_items_user_due;
-                 DROP INDEX idx_reminders_user_status_time;
-                 DROP INDEX idx_reminders_user_item;
-                 DROP INDEX idx_transactions_user_time;
-                 DROP INDEX idx_transactions_user_category;
-                 DROP INDEX idx_notes_user_created;",
-            )
-            .unwrap();
-        assert_eq!(db.schema_version().unwrap(), 1);
-    }
-
-    // 新版本启动：自动执行 v2 迁移，原有数据必须保留。
+    // 新版本启动：自动执行 v2（索引）与 v3（币种），原有数据必须保留。
     let db = Database::open_path(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 2);
+    assert_eq!(db.schema_version().unwrap(), 3);
     let title: String = db
         .connection()
         .query_row("SELECT title FROM items WHERE id = 'i-old'", [], |row| {
@@ -177,6 +175,16 @@ fn db005_upgrade_adds_indexes_and_keeps_data() {
         })
         .unwrap();
     assert_eq!(title, "legacy item");
+    let (currency, amount): (String, i64) = db
+        .connection()
+        .query_row(
+            "SELECT currency, amount FROM transactions WHERE id = 'tx-old'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(currency, "CNY", "历史交易必须默认人民币");
+    assert_eq!(amount, 1850);
     let indexes: i64 = db
         .connection()
         .query_row(
@@ -185,7 +193,52 @@ fn db005_upgrade_adds_indexes_and_keeps_data() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(indexes, 8, "v2 migration must restore all indexes");
+    assert_eq!(indexes, 9, "v2/v3 迁移必须补齐全部索引");
+}
+
+/// DB-006：v2 库（已有交易）升级到 v3 后，历史数据的币种默认为 CNY。
+#[test]
+fn db006_upgrade_v2_adds_currency_default_cny() {
+    let (_dir, path) = temp_db_path();
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                 version INTEGER PRIMARY KEY,
+                 applied_at TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        for migration in &MIGRATIONS[..2] {
+            conn.execute_batch(migration.sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, '2026-11-17T00:00:00Z')",
+                [migration.version],
+            )
+            .unwrap();
+        }
+        seed_user(&conn, "u-v2");
+        conn.execute(
+            "INSERT INTO transactions (id, user_id, type, amount, category, description, occurred_at, created_at, updated_at) \
+             VALUES ('tx-v2', 'u-v2', 'income', 500_000, 'salary', NULL, '2026-11-17T12:00:00+08:00', \
+                     '2026-11-17T00:00:00Z', '2026-11-17T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let db = Database::open_path(&path).unwrap();
+    assert_eq!(db.schema_version().unwrap(), 3);
+    let (currency, amount): (String, i64) = db
+        .connection()
+        .query_row(
+            "SELECT currency, amount FROM transactions WHERE id = 'tx-v2'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(currency, "CNY");
+    assert_eq!(amount, 500_000);
 }
 
 /// 设计方案 4.2：删除用户时业务数据通过 ON DELETE CASCADE 一并删除。

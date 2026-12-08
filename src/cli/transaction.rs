@@ -1,6 +1,7 @@
 //! Transaction（收支记录）CLI 命令定义与实现。
 //!
-//! 第一版只使用人民币：`--amount` 为整数，单位人民币分（¥18.50 → 1850）。
+//! `--amount` 为整数，单位最小货币单位“分”（默认人民币：¥18.50 → 1850）；
+//! `--currency` 为三位 ISO 4217 代码（缺省 CNY，自动转大写）。
 //! 所有业务命令都必须带全局 `--user-id`，记录按用户隔离。
 
 use clap::{Args, Subcommand};
@@ -36,13 +37,16 @@ pub struct CreateArgs {
     /// 类型：income / expense（必填）
     #[arg(long = "type", required_unless_present = "input_json")]
     pub r#type: Option<String>,
-    /// 金额，整数人民币分（必填，必须大于 0）
+    /// 金额，整数分（必填，必须大于 0）
     #[arg(
         long,
         allow_hyphen_values = true,
         required_unless_present = "input_json"
     )]
     pub amount: Option<i64>,
+    /// 币种，三位 ISO 4217 代码（缺省 CNY）
+    #[arg(long, value_name = "CODE")]
+    pub currency: Option<String>,
     /// 一级分类，例如 food
     #[arg(long)]
     pub category: Option<String>,
@@ -75,6 +79,9 @@ pub struct ListArgs {
     /// 按分类筛选
     #[arg(long)]
     pub category: Option<String>,
+    /// 按币种筛选，三位 ISO 4217 代码
+    #[arg(long, value_name = "CODE")]
+    pub currency: Option<String>,
     /// 发生时间范围起点（含）
     #[arg(long)]
     pub from: Option<String>,
@@ -93,9 +100,12 @@ pub struct UpdateArgs {
     /// 新类型
     #[arg(long = "type")]
     pub r#type: Option<String>,
-    /// 新金额（整数人民币分）
+    /// 新金额（整数分）
     #[arg(long, allow_hyphen_values = true)]
     pub amount: Option<i64>,
+    /// 新币种，三位 ISO 4217 代码
+    #[arg(long, value_name = "CODE")]
+    pub currency: Option<String>,
     /// 新分类
     #[arg(long)]
     pub category: Option<String>,
@@ -126,6 +136,9 @@ pub struct SummaryArgs {
     /// 只统计指定分类
     #[arg(long)]
     pub category: Option<String>,
+    /// 只统计指定币种（缺省汇总主币种 CNY；各币种明细见 by_currency）
+    #[arg(long, value_name = "CODE")]
+    pub currency: Option<String>,
     /// 发生时间范围起点（含）
     #[arg(long)]
     pub from: Option<String>,
@@ -145,20 +158,22 @@ pub fn run(cli: &Cli, command: &TransactionCommand) -> Result<CliOutput, AppErro
             let input = build_create_input(args)?;
             let transaction = service::create(conn, &user_id, input)?;
             let human = format!(
-                "已创建{}记录 {}（{} 分）",
+                "已创建{}记录 {}（{} 分 {}）",
                 type_label(transaction.r#type),
                 transaction.id,
-                transaction.amount
+                transaction.amount,
+                transaction.currency
             );
             Ok(CliOutput::new(serde_json::to_value(&transaction)?, human))
         }
         TransactionCommand::Get(args) => {
             let transaction = service::get(conn, &user_id, &args.id)?;
             let human = format!(
-                "{}记录 {}（{} 分）发生于 {}",
+                "{}记录 {}（{} 分 {}）发生于 {}",
                 type_label(transaction.r#type),
                 transaction.id,
                 transaction.amount,
+                transaction.currency,
                 transaction.occurred_at
             );
             Ok(CliOutput::new(serde_json::to_value(&transaction)?, human))
@@ -167,6 +182,7 @@ pub fn run(cli: &Cli, command: &TransactionCommand) -> Result<CliOutput, AppErro
             let filter = TransactionFilter::build(
                 args.r#type.as_deref(),
                 args.category.as_deref(),
+                args.currency.as_deref(),
                 args.from.as_deref(),
                 args.to.as_deref(),
             )?;
@@ -195,6 +211,7 @@ pub fn run(cli: &Cli, command: &TransactionCommand) -> Result<CliOutput, AppErro
             let filter = TransactionFilter::build(
                 args.r#type.as_deref(),
                 args.category.as_deref(),
+                args.currency.as_deref(),
                 args.from.as_deref(),
                 args.to.as_deref(),
             )?;
@@ -212,6 +229,7 @@ fn build_create_input(args: &CreateArgs) -> Result<CreateTransactionInput, AppEr
         None => CreateArgs {
             r#type: args.r#type.clone(),
             amount: args.amount,
+            currency: args.currency.clone(),
             category: args.category.clone(),
             description: args.description.clone(),
             occurred_at: args.occurred_at.clone(),
@@ -221,6 +239,7 @@ fn build_create_input(args: &CreateArgs) -> Result<CreateTransactionInput, AppEr
     Ok(CreateTransactionInput {
         r#type: args.r#type,
         amount: args.amount,
+        currency: args.currency,
         category: args.category,
         description: args.description,
         occurred_at: args.occurred_at,
@@ -235,6 +254,7 @@ fn build_update_input(args: &UpdateArgs) -> Result<(String, UpdateTransactionInp
             id: args.id.clone(),
             r#type: args.r#type.clone(),
             amount: args.amount,
+            currency: args.currency.clone(),
             category: args.category.clone(),
             description: args.description.clone(),
             occurred_at: args.occurred_at.clone(),
@@ -251,6 +271,7 @@ fn build_update_input(args: &UpdateArgs) -> Result<(String, UpdateTransactionInp
         UpdateTransactionInput {
             r#type: args.r#type,
             amount: args.amount,
+            currency: args.currency,
             category: args.category,
             description: args.description,
             occurred_at: args.occurred_at,
@@ -268,10 +289,23 @@ fn type_label(r#type: TransactionType) -> &'static str {
     }
 }
 
-/// 人类可读的汇总摘要。
+/// 人类可读的汇总摘要（主币种一行；出现多个币种时追加按币种明细）。
 fn summary_human(summary: &Summary) -> String {
-    format!(
-        "收支汇总：收入 {} 分，支出 {} 分，净额 {} 分",
-        summary.income_total, summary.expense_total, summary.net_total
-    )
+    let mut lines = vec![format!(
+        "收支汇总（{}）：收入 {} 分，支出 {} 分，净额 {} 分",
+        summary.currency, summary.income_total, summary.expense_total, summary.net_total
+    )];
+    if summary.by_currency.len() > 1 {
+        lines.push("按币种：".to_string());
+        for currency in &summary.by_currency {
+            lines.push(format!(
+                "  {}：收入 {} 分，支出 {} 分，净额 {} 分",
+                currency.currency,
+                currency.income_total,
+                currency.expense_total,
+                currency.net_total
+            ));
+        }
+    }
+    lines.join("\n")
 }

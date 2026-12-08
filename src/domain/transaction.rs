@@ -1,11 +1,12 @@
 //! transaction 领域模型：实体、枚举、输入结构、筛选条件与汇总结构。
 //!
 //! 权威表结构见 `docs/design/paadm数据表结构设计.md`：
-//! `transactions(id, user_id, type, amount, category, description,
+//! `transactions(id, user_id, type, amount, currency, category, description,
 //! occurred_at, created_at, updated_at)`。
 //!
 //! 约定：
-//! - 第一版只使用人民币，`amount` 为整数人民币分（¥18.50 → 1850），不保存币种；
+//! - `amount` 为整数最小货币单位（默认人民币分，¥18.50 → 1850），
+//!   `currency` 为三位 ISO 4217 代码（默认 `CNY`）；
 //! - `amount` 始终为正数，收入/支出由 `type` 区分；
 //! - 所有记录都属于某个 `user_id`；
 //! - 时间只保存一份 ISO 8601 字符串（保留时区偏移），范围比较交给 SQL 的 `julianday()`。
@@ -47,14 +48,27 @@ impl TransactionType {
     }
 }
 
+/// 默认币种：未显式指定时使用人民币。
+pub const DEFAULT_CURRENCY: &str = "CNY";
+
+/// 解析可选的币种输入：`None` 使用 [`DEFAULT_CURRENCY`]，显式值校验并转大写。
+pub fn parse_currency(value: Option<&str>) -> Result<String, AppError> {
+    match value {
+        None => Ok(DEFAULT_CURRENCY.to_string()),
+        Some(value) => common::validate_currency(value),
+    }
+}
+
 /// 一条收支记录（对外 JSON 结构与数据库行一一对应）。
 #[derive(Debug, Clone, Serialize)]
 pub struct Transaction {
     pub id: String,
     pub user_id: String,
     pub r#type: TransactionType,
-    /// 金额，单位人民币分（始终 > 0）。
+    /// 金额，单位最小货币单位（始终 > 0）。
     pub amount: i64,
+    /// 币种，三位 ISO 4217 代码（大写，默认 `CNY`）。
+    pub currency: String,
     pub category: Option<String>,
     pub description: Option<String>,
     pub occurred_at: String,
@@ -67,6 +81,7 @@ pub struct Transaction {
 pub struct CreateTransactionInput {
     pub r#type: Option<String>,
     pub amount: Option<i64>,
+    pub currency: Option<String>,
     pub category: Option<String>,
     pub description: Option<String>,
     pub occurred_at: Option<String>,
@@ -80,6 +95,7 @@ pub struct CreateTransactionInput {
 pub struct UpdateTransactionInput {
     pub r#type: Option<String>,
     pub amount: Option<i64>,
+    pub currency: Option<String>,
     pub category: Option<String>,
     pub description: Option<String>,
     pub occurred_at: Option<String>,
@@ -94,6 +110,8 @@ pub struct TransactionFilter {
     pub r#type: Option<TransactionType>,
     /// 按一级分类精确筛选。
     pub category: Option<String>,
+    /// 按币种精确筛选（已归一化为大写）。
+    pub currency: Option<String>,
     /// 发生时间下界（含）。
     pub from: Option<String>,
     /// 发生时间上界（含）。
@@ -105,6 +123,7 @@ impl TransactionFilter {
     pub fn build(
         r#type: Option<&str>,
         category: Option<&str>,
+        currency: Option<&str>,
         from: Option<&str>,
         to: Option<&str>,
     ) -> Result<Self, AppError> {
@@ -113,6 +132,10 @@ impl TransactionFilter {
             None => None,
         };
         let category = common::validate_optional_text("category", category)?;
+        let currency = match currency {
+            Some(value) if !value.trim().is_empty() => Some(common::validate_currency(value)?),
+            _ => None,
+        };
         let from = match from {
             Some(value) => Some(common::validate_datetime("from", value)?),
             None => None,
@@ -124,6 +147,7 @@ impl TransactionFilter {
         Ok(Self {
             r#type,
             category,
+            currency,
             from,
             to,
         })
@@ -138,11 +162,27 @@ pub struct CategoryTotal {
     pub expense: i64,
 }
 
-/// 收支基础汇总（人民币，不按币种分组）。
+/// 单一币种的汇总（不同币种之间绝不跨币种相加）。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct Summary {
+pub struct CurrencySummary {
+    pub currency: String,
     pub income_total: i64,
     pub expense_total: i64,
     pub net_total: i64,
     pub by_category: Vec<CategoryTotal>,
+}
+
+/// 收支汇总。
+///
+/// 顶层字段是“主币种”的汇总，便于只关心单一币种的调用方继续使用原有字段；
+/// `by_currency` 给出所有出现过的币种的独立汇总。主币种为 `--currency`
+/// 指定的币种，缺省为 [`DEFAULT_CURRENCY`]。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Summary {
+    pub currency: String,
+    pub income_total: i64,
+    pub expense_total: i64,
+    pub net_total: i64,
+    pub by_category: Vec<CategoryTotal>,
+    pub by_currency: Vec<CurrencySummary>,
 }

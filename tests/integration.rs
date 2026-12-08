@@ -477,13 +477,13 @@ fn item001_task_and_event_are_separated_by_type() {
 // 数据库行为
 // ---------------------------------------------------------------------------
 
-/// DB-001：首次运行初始化 SQLite（新 schema v2）。
+/// DB-001：首次运行初始化 SQLite（新 schema v3）。
 #[test]
 fn db001_first_run_initializes_database() {
     let db = TestDb::new();
     let data = db.ok_json(&["init"]);
     assert!(db.path.exists());
-    assert_eq!(data["schema_version"], 2);
+    assert_eq!(data["schema_version"], 3);
     assert!(data["db_path"].as_str().unwrap().contains("paa.db"));
 
     // 任意业务命令也会自动初始化数据库。

@@ -1,13 +1,14 @@
 //! transaction 业务服务：输入校验、业务规则，协调 Repository。
 //!
 //! 业务规则（见数据表结构设计 2.5 与测试用例 TX 系列）：
-//! - `type` ∈ {income, expense}；`amount` 必须是大于零的整数（人民币分），
+//! - `type` ∈ {income, expense}；`amount` 必须是大于零的整数（最小货币单位“分”），
 //!   收入/支出由 type 区分，金额符号不与 type 混用；
+//! - `currency` 为三位 ISO 4217 代码（大写），省略时默认 `CNY`；
 //! - `occurred_at` 必填且必须带时区偏移；
 //! - `category` / `description` 可选；
 //! - 所有操作都按 `user_id` 隔离，跨用户访问表现为“不存在”；
 //! - 修改未提供的字段不覆盖，`clear_*` 显式清空可选字段，任何修改刷新 `updated_at`；
-//! - 汇总不区分币种（第一版只有人民币），不同类别分别统计。
+//! - 汇总不跨币种相加：顶层为主币种，`by_currency` 给出各币种独立汇总。
 
 use rusqlite::Connection;
 use uuid::Uuid;
@@ -15,7 +16,7 @@ use uuid::Uuid;
 use crate::domain::common;
 use crate::domain::transaction::{
     CreateTransactionInput, Summary, Transaction, TransactionFilter, TransactionType,
-    UpdateTransactionInput,
+    UpdateTransactionInput, parse_currency,
 };
 use crate::error::AppError;
 use crate::repositories::transaction as repository;
@@ -36,6 +37,8 @@ pub fn create(
         .ok_or_else(|| AppError::invalid_argument("amount is required"))?;
     let amount = common::validate_amount(amount)?;
 
+    let currency = parse_currency(input.currency.as_deref())?;
+
     let category = common::validate_optional_text("category", input.category.as_deref())?;
     let description = common::validate_optional_text("description", input.description.as_deref())?;
 
@@ -48,6 +51,7 @@ pub fn create(
         user_id,
         r#type,
         amount,
+        currency,
         category,
         description,
         occurred_at,
@@ -94,6 +98,9 @@ pub fn update(
     if let Some(amount) = input.amount {
         transaction.amount = common::validate_amount(amount)?;
     }
+    if let Some(raw_currency) = input.currency.as_deref() {
+        transaction.currency = common::validate_currency(raw_currency)?;
+    }
     if input.clear_category {
         transaction.category = None;
     } else if let Some(category) = input.category.as_deref() {
@@ -127,7 +134,7 @@ pub fn delete(conn: &Connection, user_id: &str, id: &str) -> Result<String, AppE
     Ok(id)
 }
 
-/// 基础汇总（人民币，不区分币种）。
+/// 基础汇总：顶层为主币种，`by_currency` 给出各币种独立汇总（不跨币种相加）。
 pub fn summary(
     conn: &Connection,
     user_id: &str,

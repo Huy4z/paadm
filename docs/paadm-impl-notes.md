@@ -35,12 +35,12 @@ paadm/
 ## 2. 数据库 schema（权威，见数据表结构设计）
 
 共 6 张表：`users`、`items`、`reminders`、`transactions`、`notes`、`schema_migrations`。
-迁移在 `src/storage/migrations.rs`：v1 建表，v2 建索引。
+迁移在 `src/storage/migrations.rs`：v1 建表，v2 建索引，v3 为 `transactions` 增加 `currency` 与币种索引。
 
 - `users(id TEXT PK, provider TEXT, external_user_id TEXT, created_at TEXT, UNIQUE(provider, external_user_id))`
 - `items(id TEXT PK, user_id TEXT NOT NULL, title, description, type TEXT CHECK(task|event), status TEXT CHECK(pending|completed|cancelled) DEFAULT pending, priority INTEGER, start_at TEXT, end_at TEXT, due_at TEXT, all_day INTEGER NOT NULL DEFAULT 0 CHECK(0|1), location TEXT, created_at, updated_at, completed_at, UNIQUE(user_id,id), FK user_id→users ON DELETE CASCADE, CHECK(start_at IS NULL OR end_at IS NULL OR end_at > start_at))`
 - `reminders(id TEXT PK, user_id TEXT NOT NULL, item_id TEXT, content TEXT NOT NULL, remind_at TEXT NOT NULL, status TEXT CHECK(pending|triggered|cancelled) DEFAULT pending, created_at, updated_at, FK user_id→users ON DELETE CASCADE, FK (user_id,item_id)→items(user_id,id) ON DELETE RESTRICT)`
-- `transactions(id TEXT PK, user_id TEXT NOT NULL, type TEXT CHECK(income|expense), amount INTEGER NOT NULL CHECK(amount>0), category TEXT, description TEXT, occurred_at TEXT NOT NULL, created_at, updated_at, FK user_id→users ON DELETE CASCADE)`
+- `transactions(id TEXT PK, user_id TEXT NOT NULL, type TEXT CHECK(income|expense), amount INTEGER NOT NULL CHECK(amount>0), currency TEXT NOT NULL DEFAULT 'CNY', category TEXT, description TEXT, occurred_at TEXT NOT NULL, created_at, updated_at, FK user_id→users ON DELETE CASCADE)`（`currency` 为 v3 迁移追加）
 - `notes(id TEXT PK, user_id TEXT NOT NULL, title TEXT, content TEXT NOT NULL, created_at, updated_at, FK user_id→users ON DELETE CASCADE)`
 - `schema_migrations(version INTEGER PK, applied_at TEXT NOT NULL)`
 
@@ -65,7 +65,7 @@ paadm/
 - ID：`uuid::Uuid::new_v4().to_string()`。
 - `created_at` / `updated_at` / `completed_at`：`crate::domain::common::now_iso()`（UTC RFC3339）。
 - 时间输入：`common::validate_datetime(field, s)?`（必须带偏移；返回 trim 后原串）。旧 `parse_datetime` 仅为兼容保留。
-- 文本：`validate_required_text` / `validate_optional_text`；金额：`common::validate_amount(i64)`（>0，人民币分）；`all_day`：`common::validate_all_day(i64)`。
+- 文本：`validate_required_text` / `validate_optional_text`；金额：`common::validate_amount(i64)`（>0，最小货币单位，人民币为分）；币种：`domain::transaction::parse_currency(Option<&str>)` / `common::validate_currency`（三位 ISO 4217，统一大写，缺省 `CNY`）；`all_day`：`common::validate_all_day(i64)`。
 - **items 统一实体**：字段 `id,user_id,title,description,type,status,priority,start_at,end_at,due_at,all_day,location,created_at,updated_at,completed_at`。JSON 输出 item 对象；`priority` 为整数（可 null）；`all_day` 输出 bool。
   - task 命令组只操作 `type='task'`，schedule 命令组只操作 `type='event'`；按 ID 取/改/删时要同时校验 type，否则分别返回 TASK_NOT_FOUND / SCHEDULE_NOT_FOUND。
   - task：`title` 必填、默认 `status=pending`、可用 `priority`(int)、`due_at`；`complete` 设 `status=completed` + `completed_at`（重复完成幂等）；`cancel` 设 `cancelled`（清空 `completed_at`）。
@@ -74,12 +74,14 @@ paadm/
   - event 区间查询固定 `[from, to)` 相交：`julianday(start_at) < julianday(to)` 且 `julianday(COALESCE(end_at, start_at)) > julianday(from)`。
   - 修改只覆盖提供字段，`--clear-*` 显式清空；任何成功修改刷新 `updated_at`。
 - **reminder**：`content`/`remind_at` 必填；`item_id` 可选，提供时必须属于当前用户且存在（否则按关联错误返回；item 不存在 → 建议 ITEM 相关错误，用 `AppError::invalid_argument` 或 `TASK_NOT_FOUND` 需固定并测试）；`status` 默认 `pending`；`trigger` → `triggered`；`cancel` → `cancelled`（保留记录）；删除物理删除。排序 `julianday(remind_at) ASC, id ASC`；`--from/--to` 闭区间。
-- **transaction**：`type` ∈ income/expense；`amount` >0 整数（人民币分）；`occurred_at` 必填；`category/description` 可选；排序 `julianday(occurred_at) ASC, id ASC`；summary 输出建议：
+- **transaction**：`type` ∈ income/expense；`amount` >0 整数（该币种最小单位）；`currency` 三位代码、缺省 CNY、不区分大小写并统一大写；`occurred_at` 必填；`category/description` 可选；create/update/list/summary 都支持 `--currency`；排序 `julianday(occurred_at) ASC, id ASC`。**汇总绝不跨币种相加**：顶层字段只统计主币种（`--currency` 指定，缺省 CNY），`by_currency` 给出各币种独立明细。summary 输出：
   ```json
-  {"income_total": 300000, "expense_total": 1850, "net_total": 298150,
-   "by_category": [{"category": "food", "income": 0, "expense": 1850}]}
+  {"currency": "CNY", "income_total": 300000, "expense_total": 1850, "net_total": 298150,
+   "by_category": [{"category": "food", "income": 0, "expense": 1850}],
+   "by_currency": [{"currency": "CNY", "income_total": 300000, "expense_total": 1850,
+                    "net_total": 298150, "by_category": [{"category": "food", "income": 0, "expense": 1850}]}]}
   ```
-  （category 为 NULL 的记录只计入总额，不生成 by_category 行；by_category 按 category 升序。）
+  （category 为 NULL 的记录只计入总额，不生成 by_category 行；by_category 按 category 升序；by_currency 按币种升序；主币种无记录时顶层为 0 值。）
 - **note**：`content` 必填，`title` 可选；无标签/分类；排序 `created_at ASC, id ASC`；关键词匹配 title 或 content。
 - 通用输出：单条 data 为记录对象；list `{items, count}`；delete `{id, deleted: true}`；空列表是成功。`--input-json` 用 `crate::cli::load_input_json::<对应 Args>(src)?`，字段名与长参数一致（snake_case）。
 
@@ -99,7 +101,7 @@ paadm/
 
 ## 7. 已知限制（与权威表结构相关）
 
-1. **不迁移旧表结构**：本次重构直接使用全新的 v1（6 张表）与 v2（8 个索引）迁移；
+1. **不迁移旧表结构**：本次重构直接使用全新的 v1（6 张表）、v2（8 个索引）与 v3（币种字段 + 1 个索引）迁移；
    旧的 `tasks/schedules/...` 数据库不兼容，按需求直接删除重建，不提供旧库迁移。
 2. **`items` 的 `CHECK (end_at > start_at)` 是 TEXT 字典序比较**：应用层按真实时间点
    校验 `end_at` 严格晚于 `start_at`，一般与数据库 CHECK 一致；但如果调用方给

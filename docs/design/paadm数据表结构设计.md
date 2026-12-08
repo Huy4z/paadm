@@ -29,7 +29,7 @@
 - SQLite 连接建立后启用外键约束：`PRAGMA foreign_keys = ON;`。
 - 布尔值使用 `INTEGER`，只允许 `0` 或 `1`。
 - 枚举值使用 `TEXT`，由数据库 `CHECK` 约束和应用层共同校验。
-- 金额使用整数，单位为人民币分，避免浮点数精度问题。
+- 金额使用整数最小货币单位（人民币为分，美元为美分），避免浮点数精度问题；币种单独存三位 ISO 4217 代码。
 - `created_at` 和 `updated_at` 由应用层维护，更新时间在每次修改记录时更新。
 
 ### 1.3 用户身份
@@ -197,16 +197,18 @@ CREATE TABLE reminders (
 
 ### 2.5 `transactions` — 收入与支出
 
-收入和支出统一存储，通过 `type` 区分。
+收入和支出统一存储，通过 `type` 区分；币种通过 `currency` 单独保存，**不同币种的金额不直接相加**。
 
-第一版只使用人民币，不保存币种字段；分类为一级分类，直接以文本保存在流水记录中，不建立独立分类表。
+> 版本说明：v1 只使用人民币、不保存币种字段；v3 迁移新增
+> `currency TEXT NOT NULL DEFAULT 'CNY'`，历史数据自动视为 `CNY`。分类为一级分类，直接以文本保存在流水记录中，不建立独立分类表。
 
 | 字段 | 类型 | 约束 | 说明 |
 |---|---|---|---|
 | `id` | TEXT | PRIMARY KEY | 记录 ID，UUID |
 | `user_id` | TEXT | NOT NULL | 所属用户 |
 | `type` | TEXT | NOT NULL | `income` / `expense` |
-| `amount` | INTEGER | NOT NULL | 金额，单位为人民币分 |
+| `amount` | INTEGER | NOT NULL | 金额，单位为该币种的最小单位（人民币/美元为分） |
+| `currency` | TEXT | NOT NULL, DEFAULT `'CNY'` | 三位 ISO 4217 币种代码，应用层校验并统一大写 |
 | `category` | TEXT | NULL | 一级分类 |
 | `description` | TEXT | NULL | 备注 |
 | `occurred_at` | TEXT | NOT NULL | 实际发生时间 |
@@ -220,6 +222,7 @@ CREATE TABLE transactions (
 
     type TEXT NOT NULL CHECK (type IN ('income', 'expense')),
     amount INTEGER NOT NULL CHECK (amount > 0),
+    currency TEXT NOT NULL DEFAULT 'CNY',
     category TEXT,
     description TEXT,
 
@@ -231,13 +234,15 @@ CREATE TABLE transactions (
 );
 ```
 
+（v3 迁移对旧库执行的是等价的 `ALTER TABLE transactions ADD COLUMN currency TEXT NOT NULL DEFAULT 'CNY';`。）
+
 金额示例：
 
-| 实际金额 | 数据库存储值 |
-|---:|---:|
-| ¥18.50 | `1850` |
-| ¥12.00 | `1200` |
-| ¥5000.00 | `500000` |
+| 实际金额 | 币种 | 数据库存储值 |
+|---:|---|---:|
+| ¥18.50 | `CNY` | `1850` |
+| $18.50 | `USD` | `1850` |
+| ¥5000.00 | `CNY` | `500000` |
 
 `amount` 始终存正数，收入或支出由 `type` 表示。
 
@@ -308,6 +313,10 @@ CREATE INDEX idx_transactions_user_time
 CREATE INDEX idx_transactions_user_category
     ON transactions(user_id, category);
 
+-- v3 新增：按币种筛选流水
+CREATE INDEX idx_transactions_user_currency
+    ON transactions(user_id, currency);
+
 CREATE INDEX idx_notes_user_created
     ON notes(user_id, created_at);
 ```
@@ -375,7 +384,8 @@ PRAGMA busy_timeout = 5000;
 - 周期日程自动续期。
 - 日程单次实例之外的系列管理。
 - QQ、微信等渠道间的身份绑定和数据互通。
-- 多币种、账户、银行卡和转账。
+- 多币种之间的汇率换算、统一折算与跨币种合计（v3 起支持多币种原币记账，但汇总按币种独立统计，不做换算）。
+- 账户、银行卡和转账。
 - 独立分类管理或多级分类。
 - 笔记分类、标签、笔记关联和树形记忆。
 - 提醒的定时调度和消息推送。

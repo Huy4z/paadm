@@ -103,3 +103,25 @@ cd paadm && cargo test
 ssh <SERVER> "cd <SERVER_WORKDIR> && cargo test"
 ssh <SERVER> "sh <SERVER_WORKDIR>/scripts/server-smoke.sh"
 ```
+
+## 8. v3 币种升级验证（2026-12-08）
+
+在原有单币种版本基础上新增 `transactions.currency`（迁移 v3），验证记录：
+
+| 项目 | 结果 |
+|---|---|
+| 本地 `cargo fmt --check` | 通过 |
+| 本地 `cargo clippy --all-targets` | 无警告 |
+| 本地 `cargo test` | **185 passed, 0 failed**（9 个测试目标） |
+| 迁移升级 | `db005_upgrade_from_v1_adds_indexes_and_currency`（v1→v3，历史交易默认 CNY）与 `db006_upgrade_v2_adds_currency_default_cny`（v2→v3）均通过 |
+| 本地 CLI 冒烟 | `--currency usd` 保存为 USD；默认汇总只统计 CNY；`--currency USD` 只统计 USD；`by_currency` 分币种独立，不跨币种相加 |
+| 服务器部署冒烟 | 见 `artifacts/DEPLOYMENT.md` 记录（部署后执行 `scripts/server-smoke.sh`） |
+
+改动要点：
+
+- schema v3：`ALTER TABLE transactions ADD COLUMN currency TEXT NOT NULL DEFAULT 'CNY'` +
+  `idx_transactions_user_currency`；历史数据自动视为 CNY，不重写旧行。
+- 币种为三位 ISO 4217 代码（应用层校验、统一大写），create/update/list/summary 均支持 `--currency`。
+- summary 顶层字段保持原有 `income_total/expense_total/net_total/by_category`（主币种，缺省 CNY），
+  新增 `by_currency` 分币种明细；不同币种永不相加。
+- 插件与面板当前仍只读取顶层字段（等价于主币种 CNY），未在本轮改动范围内。

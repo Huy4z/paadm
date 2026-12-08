@@ -20,11 +20,11 @@ PAA 的本地个人事务数据管理 CLI（Rust + SQLite）。
 | `users` | PAA 用户与外部平台身份（provider + external_user_id）映射 |
 | `items` | 待办与日程统一存储（`type='task'` / `type='event'`） |
 | `reminders` | 提醒记录，`item_id` 可关联某个待办/日程，也可为独立提醒 |
-| `transactions` | 收入与支出，金额为整数人民币分 |
+| `transactions` | 收入与支出，金额为整数最小货币单位（分/美分），带三位币种代码 |
 | `notes` | 笔记 |
 | `schema_migrations` | 数据库结构版本 |
 
-约定：所有业务表都带 `user_id`，所有命令按用户隔离；时间用 ISO 8601 TEXT（带时区偏移，不另存 UTC 列）；金额用整数（¥18.50 → `1850`）；布尔用 0/1。
+约定：所有业务表都带 `user_id`，所有命令按用户隔离；时间用 ISO 8601 TEXT（带时区偏移，不另存 UTC 列）；金额用整数最小货币单位（¥18.50 → `1850`）；币种用三位 ISO 4217 代码（如 `CNY`、`USD`、`JPY`，缺省 `CNY`，输入不区分大小写并统一大写）；布尔用 0/1。
 
 ## 用户与 `--user-id`
 
@@ -127,14 +127,26 @@ paadm --user-id "$USER_ID" --json reminder create \
   --remind-at "2026-11-17T20:00:00+08:00" \
   --item-id "<task-id>"
 
-# 记录支出（整数人民币分：18.50 元 → 1850）与本月汇总
+# 记录支出（整数最小单位：18.50 元 → 1850；币种缺省 CNY）与本月汇总
 paadm --user-id "$USER_ID" --json transaction create \
-  --type expense --amount 1850 --category food \
+  --type expense --amount 1850 --currency CNY --category food \
   --description "午饭" --occurred-at "2026-11-17T12:00:00+08:00"
 
+# 美元消费：必须显式指定 --currency USD，金额单位随币种变化（如 $18.50 → 1850）
+paadm --user-id "$USER_ID" --json transaction create \
+  --type expense --amount 1850 --currency USD --category food \
+  --description "午餐" --occurred-at "2026-11-17T12:00:00+08:00"
+
+# 汇总默认只统计主币种 CNY（不跨币种相加），by_currency 给出各币种明细
 paadm --user-id "$USER_ID" --json transaction summary \
   --from "2026-11-01T00:00:00+08:00" \
   --to "2026-12-01T00:00:00+08:00"
+
+# 只看美元：--currency USD 时顶层字段与 by_category 都只统计 USD
+paadm --user-id "$USER_ID" --json transaction summary --currency USD
+
+# 列表也支持按币种筛选
+paadm --user-id "$USER_ID" --json transaction list --currency USD
 
 # 笔记
 paadm --user-id "$USER_ID" --json note create --content "记一个项目点子..."
@@ -164,7 +176,7 @@ echo '{"title":"完成数学作业","priority":3}' | \
 - 单条记录：`data` 为记录对象（含 `id`、`user_id` 等）。
 - 列表：`data = {"items": [...], "count": N}`；空列表是成功。
 - 删除：`data = {"id": "...", "deleted": true}`。
-- 汇总：`{"income_total": N, "expense_total": N, "net_total": N, "by_category": [{"category": "food", "income": 0, "expense": 1850}]}`。
+- 汇总：`{"currency": "CNY", "income_total": N, "expense_total": N, "net_total": N, "by_category": [{"category": "food", "income": 0, "expense": 1850}], "by_currency": [{"currency": "CNY", "income_total": N, "expense_total": N, "net_total": N, "by_category": [...]}]}`。顶层字段只统计主币种（`--currency` 指定，缺省 `CNY`），`by_currency` 按币种升序给出各币种独立明细，任何金额都不会跨币种相加。
 - stdout 只输出一个 JSON 对象；日志只写 stderr。
 - 退出码：成功 0；参数/输入错误 2；业务/存储错误 1。
 

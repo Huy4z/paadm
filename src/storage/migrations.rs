@@ -151,6 +151,17 @@ CREATE INDEX idx_notes_user_created
     ON notes(user_id, created_at);
 "#,
     },
+    Migration {
+        version: 3,
+        sql: r#"
+-- v3：收支记录增加币种（三位 ISO 4217 代码；历史数据默认人民币）。
+ALTER TABLE transactions
+    ADD COLUMN currency TEXT NOT NULL DEFAULT 'CNY';
+
+CREATE INDEX idx_transactions_user_currency
+    ON transactions(user_id, currency);
+"#,
+    },
 ];
 
 /// 执行所有未完成的迁移。
